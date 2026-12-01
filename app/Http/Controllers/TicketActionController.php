@@ -31,8 +31,9 @@ class TicketActionController extends Controller
     // reviewer's to make from wherever the ticket happens to sit; the pipeline
     // does not get to tell a human they may not ask for a better draft. The
     // action is safe from any section: it records the feedback, marks the old
-    // draft stale, and routes to Reply Drafting — which is exactly the state a
-    // rejected draft should be in regardless of where it came from.
+    // draft stale, and routes to the type section that owns the ticket on the
+    // processing list (replyReworkSection) — whose handler redrafts the reply
+    // regardless of where the ticket came from.
     //
     // Sending a reply IS gated (Ready to Send) — that one is irreversible and
     // leaves our system. Rejecting is not. Only irreversible, outward-facing
@@ -487,9 +488,10 @@ class TicketActionController extends Controller
     }
 
     /**
-     * Reject the proposed draft on a ticket and send it back to Reply Drafting
-     * with a feedback note. The reply-drafting handler picks the feedback up
-     * on section entry and produces a new draft that respects it.
+     * Reject the proposed draft on a ticket and send it back, with a feedback
+     * note, to the type section that owns the ticket on the processing list
+     * (see replyReworkSection). That type handler picks the feedback up on
+     * section entry and produces a new draft that respects it.
      */
     public function rejectDraft(Request $request, string $ticketId)
     {
@@ -513,8 +515,15 @@ class TicketActionController extends Controller
 
         // 3. No section gate — see the note on SEND_REPLY_REQUIRED_SECTION above.
         // The reviewer may reject from any section; we record where it came from
-        // so the Timeline shows the route the ticket actually took.
-        $currentSection = $this->currentSection($ticketId);
+        // so the Timeline shows the route the ticket actually took. While the
+        // ticket is being processed its row sits on the processing list (and is
+        // only parked on the tickets list), so that list is the one it moves on.
+        $processingSection = $this->sectionOnList($this->processingListPath(), $ticketId);
+        $onProcessingList = $processingSection !== '';
+        $currentSection = $onProcessingList ? $processingSection : $this->currentSection($ticketId);
+
+        // The type section whose handler redrafts the reply.
+        $targetSection = self::replyReworkSection($this->decompositionVerdict($file));
 
         $timestamp = gmdate('Y-m-d H:i') . ' UTC';
 
@@ -541,18 +550,94 @@ class TicketActionController extends Controller
             : $feedback;
         $file->appendTimeline(
             $timestamp . ': Draft rejected by reviewer (from ## ' . ($currentSection ?: 'unknown')
-            . '). Feedback: ' . $truncated . '. Moving back to Reply Drafting.'
+            . '). Feedback: ' . $truncated . '. Moving back to ' . $targetSection . '.'
         );
 
-        // 7. Move the ticket back to Reply Drafting via task-manager.py.
-        $this->moveToSection($file->getPath(), 'Reply Drafting');
+        // 7. Move the ticket to its type section on the processing list via
+        // task-manager.py — within that list when it is already there, else
+        // across from the tickets list.
+        $processingList = $this->listShortName($this->processingListPath());
+        if ($onProcessingList) {
+            $this->moveToSection($file->getPath(), $targetSection, $processingList);
+        } else {
+            $this->moveToSection($file->getPath(), $targetSection, null, $processingList);
+        }
 
         // 8. Success response.
         return response()->json([
             'status' => 'rejected',
-            'section' => 'Reply Drafting',
+            'section' => $targetSection,
             'feedback' => $feedback,
         ]);
+    }
+
+    /**
+     * Verdict prefix → the processing-list type section that reworks a
+     * rejected draft. The table is reply-drafting-skill § "Where a draft is
+     * reworked"; keep the two identical.
+     */
+    private const REPLY_REWORK_SECTIONS = [
+        'How-to —'              => 'Type - How-to',
+        'Data lookup —'         => 'Type - Data lookup',
+        'Bug report —'          => 'Type - Bug report',
+        'Third-party issue —'   => 'Type - Third-party issue',
+        'Clover issue —'        => 'Type - Clover issues',
+        'Multi-task —'          => 'Type - Multi-task tickets',
+        'Ask requester —'       => 'Type - Ask requester',
+        'Feature request —'     => 'Type - Feature request',
+        'Configuration change —' => 'Type - Configuration change request',
+    ];
+
+    /**
+     * A verdict with no type prefix (a ticket decomposed before the type
+     * handlers existed, `Decomposed — …`) goes to the orchestrator, which
+     * applies the drafting skill itself.
+     */
+    private const REPLY_REWORK_FALLBACK_SECTION = 'Subtasking and Categorization';
+
+    /**
+     * The processing-list section a rejected draft is reworked in, from the
+     * ticket's `decomposition_verdict`.
+     */
+    public static function replyReworkSection(string $verdict): string
+    {
+        $verdict = trim($verdict);
+        foreach (self::REPLY_REWORK_SECTIONS as $prefix => $section) {
+            if (str_starts_with($verdict, $prefix)) {
+                return $section;
+            }
+        }
+        return self::REPLY_REWORK_FALLBACK_SECTION;
+    }
+
+    /**
+     * The ticket's `decomposition_verdict`: the YAML frontmatter key, or on a
+     * file written before the frontmatter move, the `**Decomposition
+     * Verdict:**` metadata line. Empty when neither is present.
+     */
+    private function decompositionVerdict(TicketFile $file): string
+    {
+        $contents = @file_get_contents($file->getPath());
+        if ($contents !== false
+            && preg_match('/\A---\r?\n(.*?)\r?\n---\r?\n/s', $contents, $fm)
+            && preg_match('/^decomposition_verdict:[ \t]*(.*?)[ \t]*$/m', $fm[1], $m)
+        ) {
+            return self::yamlScalar($m[1]);
+        }
+        return (string) ($file->getMetadata()['Decomposition Verdict'] ?? '');
+    }
+
+    /** A single-line YAML scalar: plain, 'single-quoted' or "double-quoted". */
+    private static function yamlScalar(string $raw): string
+    {
+        if (strlen($raw) >= 2 && $raw[0] === '"' && str_ends_with($raw, '"')) {
+            $decoded = json_decode($raw);
+            return is_string($decoded) ? $decoded : substr($raw, 1, -1);
+        }
+        if (strlen($raw) >= 2 && $raw[0] === "'" && str_ends_with($raw, "'")) {
+            return str_replace("''", "'", substr($raw, 1, -1));
+        }
+        return $raw;
     }
 
     /**
@@ -1843,7 +1928,16 @@ class TicketActionController extends Controller
      */
     private function currentSection(string $ticketId): string
     {
-        $path = $this->tasksListPath();
+        return $this->sectionOnList($this->tasksListPath(), $ticketId);
+    }
+
+    /**
+     * The section (`## Name`, or a `### Name` subsection such as the
+     * processing list's `### Type - How-to`) holding the ticket's entry on the
+     * task list at $path; empty string when the entry is not on that list.
+     */
+    private function sectionOnList(string $path, string $ticketId): string
+    {
         if (!is_readable($path)) {
             return '';
         }
@@ -1857,7 +1951,7 @@ class TicketActionController extends Controller
         $needle = '[[T' . $ticketId . ']]';
 
         foreach ($lines as $line) {
-            if (preg_match('/^##\s+(.+?)\s*$/', $line, $m)) {
+            if (preg_match('/^#{2,3}\s+(.+?)\s*$/', $line, $m)) {
                 $section = trim($m[1]);
                 continue;
             }
@@ -1868,9 +1962,6 @@ class TicketActionController extends Controller
         return '';
     }
 
-    /**
-     * Shell out to task-manager.py to move the ticket entry between sections.
-     */
     /**
      * Pull the ticket's conversations from FreshService into the ticket file
      * right now, instead of waiting for the 2-minute poller.
@@ -1938,11 +2029,20 @@ class TicketActionController extends Controller
         }
     }
 
-    private function moveToSection(string $ticketFilePath, string $section): void
-    {
+    /**
+     * Shell out to task-manager.py to move the ticket entry to $section.
+     * $fromList is the list the entry sits on (default: the tickets list);
+     * $toList, when given, makes it a cross-list move onto that list.
+     */
+    private function moveToSection(
+        string $ticketFilePath,
+        string $section,
+        ?string $fromList = null,
+        ?string $toList = null
+    ): void {
         $tasksRoot = $this->tasksRoot();
         $relPath = $this->relativeTaskFile($ticketFilePath, $tasksRoot);
-        $taskListFile = $this->tasksListBasename();
+        $taskListFile = $fromList ?? $this->tasksListBasename();
 
         $cmd = [
             'python3',
@@ -1950,8 +2050,11 @@ class TicketActionController extends Controller
             'move',
             '--task-file', $relPath,
             '--task-list-file', $taskListFile,
-            '--section', $section,
         ];
+        if ($toList !== null) {
+            array_push($cmd, '--to-list', $toList);
+        }
+        array_push($cmd, '--section', $section);
 
         $process = new Process($cmd);
         $process->setTimeout(30.0);
@@ -2224,9 +2327,24 @@ class TicketActionController extends Controller
         return env('TICKETS_TASK_LIST_PATH', '/shared/task-lists/TICKETS-TASK-LIST.md');
     }
 
+    /**
+     * The list each type handler runs on, and where a rejected draft is
+     * reworked. Override via TICKETS_PROCESSING_TASK_LIST_PATH.
+     */
+    private function processingListPath(): string
+    {
+        return env('TICKETS_PROCESSING_TASK_LIST_PATH', '/shared/task-lists/TICKETS-PROCESSING-TASK-LIST.md');
+    }
+
     private function tasksListBasename(): string
     {
-        $basename = basename($this->tasksListPath(), '.md');
+        return $this->listShortName($this->tasksListPath());
+    }
+
+    /** The name task-manager.py takes for the list at $path. */
+    private function listShortName(string $path): string
+    {
+        $basename = basename($path, '.md');
         // task-manager.py's `resolve_task_list_path` accepts:
         //   - short name: 'tickets' → TICKETS-TASK-LIST.md
         //   - full filename: 'TICKETS-TASK-LIST.md' → as-is

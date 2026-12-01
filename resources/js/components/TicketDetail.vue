@@ -1706,8 +1706,9 @@ export default {
             // the reply timestamps next to it.
             return this.toLocalTime(value);
         },
-        onRejected() {
-            this.showToast('Draft sent back to Reply Drafting');
+        onRejected(body) {
+            // The server names the type section the ticket was moved to.
+            this.showToast('Draft sent back to ' + ((body && body.section) || 'its type section') + ' to be redrafted');
             // Refresh ticket data so the updated metadata/timeline shows.
             this.load();
         },

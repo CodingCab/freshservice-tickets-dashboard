@@ -28,8 +28,8 @@
 
                     <div class="rfm-feedback-pane">
                         <p class="rfm-hint">
-                            The draft will go back to <strong>Reply Drafting</strong>. Your feedback is read by the
-                            drafting agent as a hard constraint when composing the new version.
+                            The ticket goes back to its <strong>type section</strong> to be redrafted. Your feedback
+                            is read by that section's agent as a hard constraint when composing the new version.
                         </p>
 
                         <label class="rfm-label" :for="textareaId">Feedback</label>
@@ -189,7 +189,8 @@ export default {
                     return;
                 }
 
-                this.successMessage = 'Draft sent back to Reply Drafting.';
+                this.successMessage = 'Draft sent back to '
+                    + ((body && body.section) || 'its type section') + ' to be redrafted.';
                 this.$emit('rejected', body);
 
                 // Close shortly after so the user sees the confirmation.
